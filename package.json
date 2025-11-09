@@ -1,0 +1,23 @@
+{
+  "name": "log-archival-service",
+  "version": "1.0.0",
+  "description": "DeSaaS log archival service - archives VPS logs to Raspberry Pi SSD",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "test": "DRY_RUN=true node index.js",
+    "pm2:start": "pm2 start ecosystem.config.js",
+    "pm2:stop": "pm2 stop log-archival-service",
+    "pm2:restart": "pm2 restart log-archival-service",
+    "pm2:logs": "pm2 logs log-archival-service"
+  },
+  "keywords": ["logs", "archival", "raspberry-pi", "vps"],
+  "author": "DeSaaS Infrastructure Team",
+  "license": "MIT",
+  "dependencies": {
+    "node-fetch": "^2.6.7"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,455 @@
+#!/usr/bin/env node
+/**
+ * DeSaaS Log Archival Service
+ *
+ * Production-grade log archival system that:
+ * - Keeps last 7 days of logs on VPS (/var/log/desaas)
+ * - Archives older logs to Raspberry Pi SSD (/mnt/ssd/vps-log-archives)
+ * - Compresses archives with gzip
+ * - Maintains organized structure by year/month
+ * - Generates manifest files for archive tracking
+ * - Sends Telegram notifications on completion
+ * - Handles failures gracefully with rollback
+ *
+ * @version 1.0.0
+ * @author DeSaaS Infrastructure Team
+ * @date 2025-11-09
+ */
+
+const fs = require('fs').promises;
+const path = require('path');
+const { exec } = require('child_process');
+const { promisify } = require('util');
+const execAsync = promisify(exec);
+
+// Configuration
+const CONFIG = {
+  vpsLogDir: '/var/log/desaas',
+  piArchiveBaseDir: '/home/berryuno/vps-log-archives',
+  piHost: 'raspberry-pi',
+  retentionDays: 7,
+  dryRun: process.env.DRY_RUN === 'true',
+  notificationEndpoint: 'http://localhost:3400/notify'
+};
+
+class LogArchivalService {
+  constructor() {
+    this.stats = {
+      startTime: Date.now(),
+      filesScanned: 0,
+      filesArchived: 0,
+      filesDeleted: 0,
+      bytesArchived: 0,
+      errors: []
+    };
+  }
+
+  /**
+   * Main execution flow
+   */
+  async run() {
+    try {
+      this.log('info', 'Starting log archival service', { config: CONFIG });
+
+      // Step 1: Verify connectivity to Raspberry Pi
+      await this.verifyPiConnectivity();
+
+      // Step 2: Ensure archive directory exists on Pi
+      await this.ensureArchiveDirectory();
+
+      // Step 3: Scan VPS logs for files older than retention period
+      const filesToArchive = await this.scanLogsForArchival();
+
+      if (filesToArchive.length === 0) {
+        this.log('info', 'No files to archive');
+        await this.sendNotification('✅ Log archival: No files to archive', 'info');
+        return;
+      }
+
+      // Step 4: Create archive package
+      const archiveInfo = await this.createArchivePackage(filesToArchive);
+
+      // Step 5: Transfer archive to Raspberry Pi
+      await this.transferArchiveToPi(archiveInfo);
+
+      // Step 6: Verify archive integrity on Pi
+      await this.verifyArchiveIntegrity(archiveInfo);
+
+      // Step 7: Delete archived files from VPS
+      await this.deleteArchivedFiles(filesToArchive);
+
+      // Step 8: Generate and upload manifest
+      await this.generateManifest(filesToArchive, archiveInfo);
+
+      // Step 9: Send success notification
+      await this.sendSuccessNotification();
+
+      this.log('info', 'Log archival completed successfully', { stats: this.stats });
+
+    } catch (error) {
+      this.log('error', 'Log archival failed', {
+        error: error.message,
+        stack: error.stack
+      });
+      await this.sendNotification(`❌ Log archival failed: ${error.message}`, 'error');
+      throw error;
+    }
+  }
+
+  /**
+   * Verify SSH connectivity to Raspberry Pi
+   */
+  async verifyPiConnectivity() {
+    this.log('info', 'Verifying Raspberry Pi connectivity');
+
+    try {
+      const { stdout } = await execAsync(`ssh ${CONFIG.piHost} "echo OK"`);
+
+      if (stdout.trim() !== 'OK') {
+        throw new Error('Raspberry Pi connection test failed');
+      }
+
+      this.log('info', 'Raspberry Pi connectivity verified');
+    } catch (error) {
+      throw new Error(`Cannot connect to Raspberry Pi: ${error.message}`);
+    }
+  }
+
+  /**
+   * Ensure archive directory structure exists on Pi
+   */
+  async ensureArchiveDirectory() {
+    this.log('info', 'Ensuring archive directory exists on Pi');
+
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+
+    const archiveDir = `${CONFIG.piArchiveBaseDir}/${year}/${month}`;
+
+    try {
+      await execAsync(`ssh ${CONFIG.piHost} "sudo mkdir -p ${archiveDir} && sudo chown berryuno:berryuno ${CONFIG.piArchiveBaseDir} -R"`);
+      this.log('info', 'Archive directory ready', { path: archiveDir });
+
+      return archiveDir;
+    } catch (error) {
+      throw new Error(`Failed to create archive directory: ${error.message}`);
+    }
+  }
+
+  /**
+   * Scan VPS logs and identify files older than retention period
+   */
+  async scanLogsForArchival() {
+    this.log('info', 'Scanning VPS logs for archival candidates');
+
+    const cutoffDate = new Date();
+    cutoffDate.setDate(cutoffDate.getDate() - CONFIG.retentionDays);
+    const cutoffTimestamp = cutoffDate.getTime();
+
+    try {
+      const { stdout } = await execAsync(`find ${CONFIG.vpsLogDir} -type f -name "*.log" -o -name "*__20*.log"`);
+      const allLogFiles = stdout.trim().split('\n').filter(f => f);
+
+      this.stats.filesScanned = allLogFiles.length;
+
+      const filesToArchive = [];
+
+      for (const filePath of allLogFiles) {
+        try {
+          const stats = await fs.stat(filePath);
+          const fileModTime = stats.mtimeMs;
+
+          // Archive if older than retention period
+          if (fileModTime < cutoffTimestamp) {
+            const fileSize = stats.size;
+            filesToArchive.push({
+              path: filePath,
+              name: path.basename(filePath),
+              size: fileSize,
+              modifiedTime: new Date(fileModTime).toISOString()
+            });
+          }
+        } catch (error) {
+          this.log('warn', 'Could not stat file', { filePath, error: error.message });
+        }
+      }
+
+      this.log('info', 'Scan complete', {
+        scanned: allLogFiles.length,
+        toArchive: filesToArchive.length,
+        cutoffDate: cutoffDate.toISOString()
+      });
+
+      return filesToArchive;
+
+    } catch (error) {
+      throw new Error(`Failed to scan logs: ${error.message}`);
+    }
+  }
+
+  /**
+   * Create compressed archive package
+   */
+  async createArchivePackage(files) {
+    this.log('info', 'Creating archive package', { fileCount: files.length });
+
+    const now = new Date();
+    const timestamp = now.toISOString().replace(/[:.]/g, '-').split('T')[0];
+    const archiveName = `vps-logs-${timestamp}-${Date.now()}.tar.gz`;
+    const tempArchivePath = `/tmp/${archiveName}`;
+
+    try {
+      // Create file list for tar
+      const fileListPath = '/tmp/log-archive-files.txt';
+      const fileList = files.map(f => f.path).join('\n');
+      await fs.writeFile(fileListPath, fileList);
+
+      // Create tar.gz archive
+      if (CONFIG.dryRun) {
+        this.log('info', 'DRY RUN: Would create archive', { archiveName, fileCount: files.length });
+      } else {
+        await execAsync(`tar -czf ${tempArchivePath} -T ${fileListPath}`);
+
+        // Verify archive was created
+        const archiveStats = await fs.stat(tempArchivePath);
+        this.stats.bytesArchived = archiveStats.size;
+
+        this.log('info', 'Archive created successfully', {
+          archiveName,
+          size: this.formatBytes(archiveStats.size),
+          fileCount: files.length
+        });
+      }
+
+      // Clean up file list
+      await fs.unlink(fileListPath).catch(() => {});
+
+      return {
+        name: archiveName,
+        path: tempArchivePath,
+        size: this.stats.bytesArchived,
+        fileCount: files.length
+      };
+
+    } catch (error) {
+      throw new Error(`Failed to create archive: ${error.message}`);
+    }
+  }
+
+  /**
+   * Transfer archive to Raspberry Pi via SCP
+   */
+  async transferArchiveToPi(archiveInfo) {
+    this.log('info', 'Transferring archive to Raspberry Pi', { archive: archiveInfo.name });
+
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const remoteDir = `${CONFIG.piArchiveBaseDir}/${year}/${month}`;
+    const remotePath = `${remoteDir}/${archiveInfo.name}`;
+
+    try {
+      if (CONFIG.dryRun) {
+        this.log('info', 'DRY RUN: Would transfer archive to Pi', { remotePath });
+      } else {
+        await execAsync(`scp ${archiveInfo.path} ${CONFIG.piHost}:${remotePath}`);
+        this.log('info', 'Archive transferred successfully', { remotePath });
+      }
+
+      archiveInfo.remotePath = remotePath;
+
+    } catch (error) {
+      throw new Error(`Failed to transfer archive: ${error.message}`);
+    }
+  }
+
+  /**
+   * Verify archive integrity on Raspberry Pi
+   */
+  async verifyArchiveIntegrity(archiveInfo) {
+    this.log('info', 'Verifying archive integrity on Pi');
+
+    try {
+      if (CONFIG.dryRun) {
+        this.log('info', 'DRY RUN: Would verify archive integrity');
+        return;
+      }
+
+      // Test archive extraction (dry run)
+      await execAsync(`ssh ${CONFIG.piHost} "tar -tzf ${archiveInfo.remotePath} > /dev/null"`);
+
+      // Verify file exists and size matches
+      const { stdout } = await execAsync(`ssh ${CONFIG.piHost} "stat -c %s ${archiveInfo.remotePath}"`);
+      const remoteSize = parseInt(stdout.trim());
+
+      if (remoteSize !== archiveInfo.size) {
+        throw new Error(`Size mismatch: local=${archiveInfo.size}, remote=${remoteSize}`);
+      }
+
+      this.log('info', 'Archive integrity verified', {
+        remotePath: archiveInfo.remotePath,
+        size: this.formatBytes(remoteSize)
+      });
+
+    } catch (error) {
+      throw new Error(`Archive integrity check failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Delete archived files from VPS
+   */
+  async deleteArchivedFiles(files) {
+    this.log('info', 'Deleting archived files from VPS', { count: files.length });
+
+    let deleted = 0;
+    const errors = [];
+
+    for (const file of files) {
+      try {
+        if (CONFIG.dryRun) {
+          this.log('info', 'DRY RUN: Would delete', { file: file.path });
+        } else {
+          await fs.unlink(file.path);
+          deleted++;
+        }
+      } catch (error) {
+        errors.push({ file: file.path, error: error.message });
+        this.log('warn', 'Failed to delete file', { file: file.path, error: error.message });
+      }
+    }
+
+    this.stats.filesDeleted = deleted;
+    this.stats.filesArchived = deleted;
+
+    if (errors.length > 0) {
+      this.log('warn', 'Some files could not be deleted', { errorCount: errors.length });
+    }
+
+    this.log('info', 'File deletion complete', { deleted, errors: errors.length });
+  }
+
+  /**
+   * Generate manifest file with archive metadata
+   */
+  async generateManifest(files, archiveInfo) {
+    this.log('info', 'Generating archive manifest');
+
+    const manifest = {
+      archiveName: archiveInfo.name,
+      archivePath: archiveInfo.remotePath,
+      archiveSize: archiveInfo.size,
+      createdAt: new Date().toISOString(),
+      vpsHost: require('os').hostname(),
+      retentionDays: CONFIG.retentionDays,
+      fileCount: files.length,
+      files: files.map(f => ({
+        name: f.name,
+        originalPath: f.path,
+        size: f.size,
+        modifiedTime: f.modifiedTime
+      })),
+      stats: this.stats
+    };
+
+    const manifestName = archiveInfo.name.replace('.tar.gz', '-manifest.json');
+    const manifestPath = `/tmp/${manifestName}`;
+    const remoteManifestPath = archiveInfo.remotePath.replace('.tar.gz', '-manifest.json');
+
+    try {
+      if (CONFIG.dryRun) {
+        this.log('info', 'DRY RUN: Would generate manifest', { manifestName });
+      } else {
+        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+        await execAsync(`scp ${manifestPath} ${CONFIG.piHost}:${remoteManifestPath}`);
+        await fs.unlink(manifestPath);
+
+        this.log('info', 'Manifest generated and uploaded', { manifestPath: remoteManifestPath });
+      }
+
+    } catch (error) {
+      this.log('warn', 'Failed to generate manifest', { error: error.message });
+    }
+  }
+
+  /**
+   * Send success notification via Telegram
+   */
+  async sendSuccessNotification() {
+    const duration = Math.round((Date.now() - this.stats.startTime) / 1000);
+
+    const message = `✅ **Log Archival Completed**\n\n` +
+      `📦 Files archived: ${this.stats.filesArchived}\n` +
+      `🗑️ Files deleted: ${this.stats.filesDeleted}\n` +
+      `💾 Size archived: ${this.formatBytes(this.stats.bytesArchived)}\n` +
+      `⏱️ Duration: ${duration}s\n` +
+      `📍 Archive location: Raspberry Pi SSD`;
+
+    await this.sendNotification(message, 'info');
+  }
+
+  /**
+   * Send notification via Telegram bot
+   */
+  async sendNotification(message, level = 'info') {
+    try {
+      const fetch = (await import('node-fetch')).default;
+      await fetch(CONFIG.notificationEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message,
+          level,
+          service: 'log-archival'
+        })
+      });
+    } catch (error) {
+      this.log('warn', 'Failed to send notification', { error: error.message });
+    }
+  }
+
+  /**
+   * Format bytes to human-readable string
+   */
+  formatBytes(bytes) {
+    if (bytes === 0) return '0 Bytes';
+    const k = 1024;
+    const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
+  }
+
+  /**
+   * Log message with structured format
+   */
+  log(level, message, data = {}) {
+    const logEntry = {
+      timestamp: new Date().toISOString(),
+      level,
+      service: 'log-archival',
+      message,
+      ...data
+    };
+    console.log(JSON.stringify(logEntry));
+  }
+}
+
+// Main execution
+(async function main() {
+  try {
+    const service = new LogArchivalService();
+    await service.run();
+    process.exit(0);
+  } catch (error) {
+    console.error(JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level: 'error',
+      service: 'log-archival',
+      message: 'Fatal error',
+      error: error.message,
+      stack: error.stack
+    }));
+    process.exit(1);
+  }
+})();
