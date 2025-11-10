@@ -11,7 +11,7 @@ module.exports = {
     cwd: '/home/newadmin/services/log-archival-service',
     instances: 1,
     exec_mode: 'fork',
-    autorestart: true,
+    autorestart: false,  // Disabled - use cron_restart only (this is a scheduled job, not long-lived service)
     watch: false,
     max_memory_restart: '200M',
     cron_restart: '0 2 * * *',  // Run at 2:00 AM daily

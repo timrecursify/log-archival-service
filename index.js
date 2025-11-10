@@ -67,7 +67,13 @@ class LogArchivalService {
       }
 
       // Step 2: Ensure archive directory exists on Pi
-      await this.ensureArchiveDirectory();
+      const archiveDir = await this.ensureArchiveDirectory();
+
+      // If archiveDir is null, Pi became unavailable during setup - skip gracefully
+      if (archiveDir === null) {
+        this.log('info', 'Raspberry Pi became unavailable after initial check - gracefully skipping archival');
+        return;
+      }
 
       // Step 3: Scan VPS logs for files older than retention period
       const filesToArchive = await this.scanLogsForArchival();
@@ -161,6 +167,45 @@ class LogArchivalService {
   }
 
   /**
+   * Execute SSH command with retry logic and exponential backoff
+   * @param {string} command - SSH command to execute
+   * @param {string} description - Description for logging
+   * @returns {Promise<object>} - stdout and stderr
+   */
+  async executeSSHWithRetry(command, description) {
+    for (let attempt = 1; attempt <= CONFIG.maxRetries; attempt++) {
+      try {
+        const result = await execAsync(command, { timeout: 30000 });
+        this.log('info', `${description} succeeded`, { attempt });
+        return result;
+      } catch (error) {
+        const isLastAttempt = attempt === CONFIG.maxRetries;
+        const delay = CONFIG.retryDelayMs * Math.pow(2, attempt - 1);
+
+        this.log(isLastAttempt ? 'error' : 'warn', `${description} failed`, {
+          attempt,
+          maxRetries: CONFIG.maxRetries,
+          error: error.message,
+          nextRetryIn: isLastAttempt ? null : `${delay}ms`
+        });
+
+        if (isLastAttempt) {
+          // Check if graceful degradation is enabled
+          if (CONFIG.gracefulDegradation) {
+            this.log('warn', `${description} failed after all retries - gracefully degrading`, {
+              attempts: CONFIG.maxRetries
+            });
+            return null; // Return null to signal graceful failure
+          }
+          throw new Error(`${description} failed after ${CONFIG.maxRetries} attempts: ${error.message}`);
+        }
+
+        await this.sleep(delay);
+      }
+    }
+  }
+
+  /**
    * Ensure archive directory structure exists on Pi
    */
   async ensureArchiveDirectory() {
@@ -172,14 +217,18 @@ class LogArchivalService {
 
     const archiveDir = `${CONFIG.piArchiveBaseDir}/${year}/${month}`;
 
-    try {
-      await execAsync(`ssh ${CONFIG.piHost} "sudo mkdir -p ${archiveDir} && sudo chown berryuno:berryuno ${CONFIG.piArchiveBaseDir} -R"`);
-      this.log('info', 'Archive directory ready', { path: archiveDir });
+    const result = await this.executeSSHWithRetry(
+      `ssh ${CONFIG.piHost} "sudo mkdir -p ${archiveDir} && sudo chown berryuno:berryuno ${CONFIG.piArchiveBaseDir} -R"`,
+      'Create archive directory on Pi'
+    );
 
-      return archiveDir;
-    } catch (error) {
-      throw new Error(`Failed to create archive directory: ${error.message}`);
+    if (result === null) {
+      // Graceful degradation - Pi unavailable
+      return null;
     }
+
+    this.log('info', 'Archive directory ready', { path: archiveDir });
+    return archiveDir;
   }
 
   /**
@@ -294,19 +343,23 @@ class LogArchivalService {
     const remoteDir = `${CONFIG.piArchiveBaseDir}/${year}/${month}`;
     const remotePath = `${remoteDir}/${archiveInfo.name}`;
 
-    try {
-      if (CONFIG.dryRun) {
-        this.log('info', 'DRY RUN: Would transfer archive to Pi', { remotePath });
-      } else {
-        await execAsync(`scp ${archiveInfo.path} ${CONFIG.piHost}:${remotePath}`);
-        this.log('info', 'Archive transferred successfully', { remotePath });
-      }
-
+    if (CONFIG.dryRun) {
+      this.log('info', 'DRY RUN: Would transfer archive to Pi', { remotePath });
       archiveInfo.remotePath = remotePath;
-
-    } catch (error) {
-      throw new Error(`Failed to transfer archive: ${error.message}`);
+      return;
     }
+
+    const result = await this.executeSSHWithRetry(
+      `scp ${archiveInfo.path} ${CONFIG.piHost}:${remotePath}`,
+      'Transfer archive to Pi'
+    );
+
+    if (result === null) {
+      throw new Error('Failed to transfer archive: Raspberry Pi unavailable');
+    }
+
+    this.log('info', 'Archive transferred successfully', { remotePath });
+    archiveInfo.remotePath = remotePath;
   }
 
   /**
@@ -315,31 +368,41 @@ class LogArchivalService {
   async verifyArchiveIntegrity(archiveInfo) {
     this.log('info', 'Verifying archive integrity on Pi');
 
-    try {
-      if (CONFIG.dryRun) {
-        this.log('info', 'DRY RUN: Would verify archive integrity');
-        return;
-      }
-
-      // Test archive extraction (dry run)
-      await execAsync(`ssh ${CONFIG.piHost} "tar -tzf ${archiveInfo.remotePath} > /dev/null"`);
-
-      // Verify file exists and size matches
-      const { stdout } = await execAsync(`ssh ${CONFIG.piHost} "stat -c %s ${archiveInfo.remotePath}"`);
-      const remoteSize = parseInt(stdout.trim());
-
-      if (remoteSize !== archiveInfo.size) {
-        throw new Error(`Size mismatch: local=${archiveInfo.size}, remote=${remoteSize}`);
-      }
-
-      this.log('info', 'Archive integrity verified', {
-        remotePath: archiveInfo.remotePath,
-        size: this.formatBytes(remoteSize)
-      });
-
-    } catch (error) {
-      throw new Error(`Archive integrity check failed: ${error.message}`);
+    if (CONFIG.dryRun) {
+      this.log('info', 'DRY RUN: Would verify archive integrity');
+      return;
     }
+
+    // Test archive extraction (dry run)
+    const tarResult = await this.executeSSHWithRetry(
+      `ssh ${CONFIG.piHost} "tar -tzf ${archiveInfo.remotePath} > /dev/null"`,
+      'Verify archive can be extracted'
+    );
+
+    if (tarResult === null) {
+      throw new Error('Archive integrity check failed: Raspberry Pi unavailable');
+    }
+
+    // Verify file exists and size matches
+    const statResult = await this.executeSSHWithRetry(
+      `ssh ${CONFIG.piHost} "stat -c %s ${archiveInfo.remotePath}"`,
+      'Verify archive size'
+    );
+
+    if (statResult === null) {
+      throw new Error('Archive size verification failed: Raspberry Pi unavailable');
+    }
+
+    const remoteSize = parseInt(statResult.stdout.trim());
+
+    if (remoteSize !== archiveInfo.size) {
+      throw new Error(`Size mismatch: local=${archiveInfo.size}, remote=${remoteSize}`);
+    }
+
+    this.log('info', 'Archive integrity verified', {
+      remotePath: archiveInfo.remotePath,
+      size: this.formatBytes(remoteSize)
+    });
   }
 
   /**
@@ -405,13 +468,24 @@ class LogArchivalService {
     try {
       if (CONFIG.dryRun) {
         this.log('info', 'DRY RUN: Would generate manifest', { manifestName });
-      } else {
-        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2));
-        await execAsync(`scp ${manifestPath} ${CONFIG.piHost}:${remoteManifestPath}`);
-        await fs.unlink(manifestPath);
-
-        this.log('info', 'Manifest generated and uploaded', { manifestPath: remoteManifestPath });
+        return;
       }
+
+      await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+
+      const result = await this.executeSSHWithRetry(
+        `scp ${manifestPath} ${CONFIG.piHost}:${remoteManifestPath}`,
+        'Upload manifest to Pi'
+      );
+
+      await fs.unlink(manifestPath).catch(() => {}); // Clean up temp file
+
+      if (result === null) {
+        this.log('warn', 'Failed to upload manifest - Pi unavailable (non-critical)');
+        return;
+      }
+
+      this.log('info', 'Manifest generated and uploaded', { manifestPath: remoteManifestPath });
 
     } catch (error) {
       this.log('warn', 'Failed to generate manifest', { error: error.message });
