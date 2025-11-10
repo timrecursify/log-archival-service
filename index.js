@@ -29,7 +29,10 @@ const CONFIG = {
   piHost: 'raspberry-pi',
   retentionDays: 7,
   dryRun: process.env.DRY_RUN === 'true',
-  notificationEndpoint: 'http://localhost:3400/notify'
+  notificationEndpoint: 'http://localhost:3400/notify',
+  maxRetries: 3,
+  retryDelayMs: 2000,
+  gracefulDegradation: true
 };
 
 class LogArchivalService {
@@ -52,7 +55,16 @@ class LogArchivalService {
       this.log('info', 'Starting log archival service', { config: CONFIG });
 
       // Step 1: Verify connectivity to Raspberry Pi
-      await this.verifyPiConnectivity();
+      const piAvailable = await this.verifyPiConnectivity();
+
+      if (!piAvailable) {
+        if (CONFIG.gracefulDegradation) {
+          this.log('info', 'Raspberry Pi unavailable, gracefully skipping archival');
+          return;
+        } else {
+          throw new Error('Raspberry Pi unavailable and graceful degradation disabled');
+        }
+      }
 
       // Step 2: Ensure archive directory exists on Pi
       await this.ensureArchiveDirectory();
@@ -62,7 +74,6 @@ class LogArchivalService {
 
       if (filesToArchive.length === 0) {
         this.log('info', 'No files to archive');
-        await this.sendNotification('✅ Log archival: No files to archive', 'info');
         return;
       }
 
@@ -91,28 +102,62 @@ class LogArchivalService {
         error: error.message,
         stack: error.stack
       });
-      await this.sendNotification(`❌ Log archival failed: ${error.message}`, 'error');
+
+      // Only send notification if Pi is available (avoid rate limiting)
+      if (!error.message.includes('Raspberry Pi')) {
+        await this.sendNotification(`❌ Log archival failed: ${error.message}`, 'error');
+      }
+
       throw error;
     }
   }
 
   /**
-   * Verify SSH connectivity to Raspberry Pi
+   * Verify SSH connectivity to Raspberry Pi with retry logic
+   * @returns {Promise<boolean>} - true if connected, false if unavailable
    */
   async verifyPiConnectivity() {
     this.log('info', 'Verifying Raspberry Pi connectivity');
 
-    try {
-      const { stdout } = await execAsync(`ssh ${CONFIG.piHost} "echo OK"`);
+    for (let attempt = 1; attempt <= CONFIG.maxRetries; attempt++) {
+      try {
+        const { stdout } = await execAsync(`ssh -o ConnectTimeout=5 ${CONFIG.piHost} "echo OK"`, {
+          timeout: 10000
+        });
 
-      if (stdout.trim() !== 'OK') {
-        throw new Error('Raspberry Pi connection test failed');
+        if (stdout.trim() === 'OK') {
+          this.log('info', 'Raspberry Pi connectivity verified', { attempt });
+          return true;
+        }
+      } catch (error) {
+        const isLastAttempt = attempt === CONFIG.maxRetries;
+        const delay = CONFIG.retryDelayMs * Math.pow(2, attempt - 1);
+
+        this.log(isLastAttempt ? 'warn' : 'info', 'Raspberry Pi connection attempt failed', {
+          attempt,
+          maxRetries: CONFIG.maxRetries,
+          error: error.message,
+          nextRetryIn: isLastAttempt ? null : `${delay}ms`
+        });
+
+        if (!isLastAttempt) {
+          await this.sleep(delay);
+        }
       }
-
-      this.log('info', 'Raspberry Pi connectivity verified');
-    } catch (error) {
-      throw new Error(`Cannot connect to Raspberry Pi: ${error.message}`);
     }
+
+    this.log('warn', 'Raspberry Pi unavailable after all retries', {
+      attempts: CONFIG.maxRetries
+    });
+
+    return false;
+  }
+
+  /**
+   * Sleep utility for retry delays
+   */
+  sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
   }
 
   /**
@@ -442,14 +487,20 @@ class LogArchivalService {
     await service.run();
     process.exit(0);
   } catch (error) {
+    // Check if error is due to Pi unavailability (graceful failure)
+    const isGracefulFailure = error.message && error.message.includes('Raspberry Pi unavailable');
+
     console.error(JSON.stringify({
       timestamp: new Date().toISOString(),
-      level: 'error',
+      level: isGracefulFailure ? 'warn' : 'error',
       service: 'log-archival',
-      message: 'Fatal error',
+      message: isGracefulFailure ? 'Raspberry Pi temporarily unavailable' : 'Fatal error',
       error: error.message,
-      stack: error.stack
+      stack: error.stack,
+      gracefulFailure: isGracefulFailure
     }));
-    process.exit(1);
+
+    // Exit with 0 for graceful failures to prevent PM2 restart counting
+    process.exit(isGracefulFailure ? 0 : 1);
   }
 })();
